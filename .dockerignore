@@ -1,0 +1,11 @@
+.git
+.env
+.env.*
+.state
+state
+bin
+dist
+exports
+tools
+config.local.json
+*.duckdb*
