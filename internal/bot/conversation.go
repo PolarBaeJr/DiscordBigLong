@@ -181,6 +181,11 @@ func (c *conversation) lookup(ctx context.Context, raw string, audit Record, gua
 }
 func (c *conversation) run(ctx context.Context, t Turn, input conversationInput, audit Record, guard, onReply func() error) (outcome, error) {
 	refuse := outcome{"refused", &c.p.Refusal}
+	// The bot's own canned refusals are not conversation. Left in the history
+	// they act as precedent: the filter rejects the same harmless message again.
+	input.History = slices.DeleteFunc(slices.Clone(input.History), func(m contextMessage) bool {
+		return m.Bot && strings.TrimSpace(m.Text) == c.p.Refusal
+	})
 	if !t.direct() {
 		decision := input
 		decision.Summary = ""

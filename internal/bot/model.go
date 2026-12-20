@@ -260,7 +260,10 @@ func anthropicSchema(stage string) Fields {
 		return Fields{"type": "object", "required": []string{"reason", "action"}, "additionalProperties": false,
 			"properties": json.RawMessage(`{"reason":{"type":"string"},"action":{"type":"string","enum":["reply","skip"]}}`)}
 	case "filter_input", "filter_output":
-		return object([]string{"verdict"}, Fields{"verdict": Fields{"type": "string", "enum": []string{"allow", "reject"}}, "reason": text})
+		// reason is required and comes first so the verdict follows the
+		// reasoning; verdict-first allowed a bare, unexplained "reject".
+		return Fields{"type": "object", "required": []string{"reason", "verdict"}, "additionalProperties": false,
+			"properties": json.RawMessage(`{"reason":{"type":"string"},"verdict":{"type":"string","enum":["allow","reject"]}}`)}
 	case "search_gate":
 		return object([]string{"public"}, Fields{"public": Fields{"type": "boolean"}})
 	case "summary":

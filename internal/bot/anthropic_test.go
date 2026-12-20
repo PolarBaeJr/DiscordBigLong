@@ -346,7 +346,7 @@ func TestAnthropicConfig(t *testing.T) {
 func TestAnthropicSchema(t *testing.T) {
 	for stage, want := range map[string]string{
 		"decide":       `{"additionalProperties":false,"properties":{"reason":{"type":"string"},"action":{"type":"string","enum":["reply","skip"]}},"required":["reason","action"],"type":"object"}`,
-		"filter_input": `{"additionalProperties":false,"properties":{"reason":{"type":"string"},"verdict":{"enum":["allow","reject"],"type":"string"}},"required":["verdict"],"type":"object"}`,
+		"filter_input": `{"additionalProperties":false,"properties":{"reason":{"type":"string"},"verdict":{"type":"string","enum":["allow","reject"]}},"required":["reason","verdict"],"type":"object"}`,
 		"search_gate":  `{"additionalProperties":false,"properties":{"public":{"type":"boolean"}},"required":["public"],"type":"object"}`,
 		"summary":      `{"additionalProperties":false,"properties":{"summary":{"type":"string"}},"required":["summary"],"type":"object"}`,
 	} {
