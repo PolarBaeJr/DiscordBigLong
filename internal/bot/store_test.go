@@ -237,6 +237,35 @@ func TestPostgresVersion007Upgrade(t *testing.T) {
 	}
 }
 
+func TestDuckDBVersion001Upgrade(t *testing.T) {
+	ctx := context.Background()
+	s := fixtureDB(t, "duckdb", false)
+	require(t, exec(ctx, s.db, "CREATE TABLE bot_migrations (version integer PRIMARY KEY)"))
+	q, err := os.ReadFile(filepath.Join("..", "..", "sql", "duckdb", "001-initial.sql"))
+	require(t, err)
+	require(t, exec(ctx, s.db, string(q)))
+	require(t, exec(ctx, s.db, "INSERT INTO bot_migrations VALUES (1)"))
+	ch := fixtureObservation(roomID)
+	_, err = observe(ctx, s.db, ch, "")
+	require(t, err)
+	if err := s.verify(ctx); err == nil {
+		t.Fatal("version 1 passed verification")
+	}
+	require(t, s.migrate(ctx))
+	require(t, s.verify(ctx))
+	applied, err := versionRows(s.db.QueryContext(ctx, "SELECT version FROM bot_migrations ORDER BY version"))
+	require(t, err)
+	if !slices.Equal(applied, []int{1, 2}) {
+		t.Fatal(applied)
+	}
+	var channels, summaries int
+	require(t, s.db.QueryRowContext(ctx, "SELECT count(*) FROM channels WHERE id=$1", ch.ChannelID).Scan(&channels))
+	require(t, s.db.QueryRowContext(ctx, "SELECT count(*) FROM channel_summaries").Scan(&summaries))
+	if channels != 1 || summaries != 0 {
+		t.Fatal(channels, summaries)
+	}
+}
+
 func testQueueState(t *testing.T, db *Store, id string) string {
 	t.Helper()
 	var state string

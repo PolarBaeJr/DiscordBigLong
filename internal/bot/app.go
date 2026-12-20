@@ -312,12 +312,23 @@ func service(ctx context.Context, c config) error {
 	if c.OCR {
 		builder.ocr = &imageReader{sem: make(chan struct{}, 1), client: a.http}
 	}
-	conversation := &conversation{model: newModel(c, a.http), p: p, searchRoot: c.SearchURL, client: a.http}
+	model := newModel(c, a.http)
+	model.cachePrefixes = []string{p.General, p.Adult, p.Filter}
+	conversation := &conversation{model: model, p: p, searchRoot: c.SearchURL, client: a.http}
 	a.conversation = conversation
 	if a.embed != nil {
 		conversation.memory = builder
 	}
 	worker := &turnWorker{store: db, journal: j, discord: a.gateway, context: builder, conversation: conversation, peers: c.Peers}
+	builder.summaries = c.Summary
+	if c.Summary {
+		loc, _ := time.LoadLocation(c.Catchup.Timezone)
+		s := &summarizer{store: db, model: model, journal: j, historyLimit: c.History, trigger: c.SummaryTrigger, loc: loc,
+			botID: client.ApplicationID.String(), now: time.Now, sem: make(chan struct{}, 1), next: map[string]time.Time{}}
+		worker.summarize = func(t Turn) {
+			a.task("summary:"+t.Scope.ChannelID, "", func(<-chan struct{}) error { s.run(a.runCtx, t); return nil })
+		}
+	}
 	if err := client.OpenGateway(startup); err != nil {
 		stopFlush()
 		<-flushDone

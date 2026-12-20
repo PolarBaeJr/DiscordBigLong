@@ -668,6 +668,58 @@ func (s *Store) recent(ctx context.Context, t Turn, limit int) ([]Message, error
 	}
 	return ms, s.attachments(ctx, s.db, ms)
 }
+
+type channelSummary struct {
+	Text, ThroughID string
+	Count           int
+}
+
+func (s *Store) summary(ctx context.Context, scope Scope) (v channelSummary, err error) {
+	err = s.db.QueryRowContext(ctx, qSummary, scope.ChannelID, scope.Epoch).Scan(&v.Text, &v.ThroughID, &v.Count)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
+}
+
+// summaryPending lists recorded messages after the watermark that are older
+// than the newest keep messages of the channel.
+func (s *Store) summaryPending(ctx context.Context, scope Scope, after string, keep, limit int) ([]Message, error) {
+	var cutoff string
+	err := s.db.QueryRowContext(ctx, s.dialect(qSummaryCutoff), scope.ChannelID, scope.Epoch, keep-1).Scan(&cutoff)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []Message{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, s.dialect(qSummaryPending), scope.ChannelID, scope.Epoch, first(after, "0"), cutoff, limit)
+	return collect(rows, err, func(r *sql.Rows) (Message, error) { return scanMessage(r, false) })
+}
+func (s *Store) saveSummary(ctx context.Context, scope Scope, previous string, next channelSummary) (saved bool, err error) {
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		var guild, current string
+		var adult bool
+		var epoch int
+		err := tx.QueryRowContext(ctx, s.dialect(qVerifyMemoryScope), scope.ChannelID).Scan(&guild, &adult, &epoch)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && (guild != scope.GuildID || adult != scope.Adult || epoch != scope.Epoch)) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		err = tx.QueryRowContext(ctx, qSummaryThrough, scope.ChannelID, scope.Epoch).Scan(&current)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if current != previous || !beforeID(current, next.ThroughID) {
+			return nil
+		}
+		saved = true
+		return exec(ctx, tx, qSaveSummary, scope.ChannelID, scope.Epoch, next.Text, next.ThroughID, next.Count)
+	})
+	return saved && err == nil, err
+}
 func (s *Store) dependency(ctx context.Context, t Turn) (*Message, error) {
 	if t.DependencyID == "" {
 		return nil, nil

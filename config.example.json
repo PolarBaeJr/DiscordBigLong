@@ -31,6 +31,8 @@
   "conversation": {
     "historyMessages": 20,
     "memoryResults": 5,
-    "ocrAttachments": 2
+    "ocrAttachments": 2,
+    "summary": true,
+    "summaryTriggerMessages": 50
   }
 }

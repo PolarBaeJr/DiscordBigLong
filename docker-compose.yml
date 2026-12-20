@@ -1,0 +1,17 @@
+services:
+  big-long:
+    build: .
+    container_name: big-long
+    restart: unless-stopped
+    env_file: .env
+    labels:
+      # Tracked by the homelab dashboard (lifecycle/logs) but not routed: the bot
+      # has no web port, so there is no proxy.enable/host/port and no edge network.
+      proxy.service:    "big-long"
+      # One gateway connection per Discord token: never run a second replica.
+      proxy.unscalable: "true"
+    volumes:
+      # Database and message spool; keep this folder to keep the bot's memory.
+      - ./state:/app/.state
+      # Optional local overrides (model routes); see docs/configuration.md.
+      - ./config.local.json:/app/config.local.json:ro

@@ -31,6 +31,7 @@ type turnWorker struct {
 	context      *contextBuilder
 	conversation *conversation
 	peers        peerPolicy
+	summarize    func(Turn)
 }
 
 func (w *turnWorker) audit(ctx context.Context, id string) Record {
@@ -277,6 +278,13 @@ func (w *turnWorker) deliver(ctx context.Context, t Turn) (retry time.Duration, 
 	return 0, w.journal.commit(ctx, Entry{Kind: "delivery", TurnID: t.ID, Outcome: "sent", Message: &m})
 }
 func (w *turnWorker) process(ctx context.Context, t Turn) error {
+	err := w.processTurn(ctx, t)
+	if err == nil && w.summarize != nil && ctx.Err() == nil {
+		w.summarize(t)
+	}
+	return err
+}
+func (w *turnWorker) processTurn(ctx context.Context, t Turn) error {
 	id := t.ID
 	if t.State == "processing" {
 		if err := w.generate(ctx, t); err != nil {

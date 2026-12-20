@@ -44,7 +44,7 @@ Windows Arm64 或使用 musl 的 Linux 可從原始碼建置 `postgresonly` 版�
 | DuckDB（新安裝預設） | 不需設定，或設 `DATABASE_DRIVER=duckdb`；`DUCKDB_PATH` 可自訂 | 首次啟動自動建立並遷移資料庫。預設 `.state/bot.duckdb`，或放在自訂 `SPOOL_DIR` 的上一層。路徑可含空格與中文。檔名使用不含問號及百分號的形式。 |
 | PostgreSQL + pgvector | 設 `DATABASE_DRIVER=postgres` 和 `DATABASE_URL` | 在目標 DB 執行 `CREATE EXTENSION IF NOT EXISTS vector;`，再執行 `./bin/discord-bot db migrate` |
 
-原有安裝若已填 `DATABASE_URL` 且未指定 driver，仍用 PostgreSQL。升級前先備份並停止 Bot。已套用 001–010 的 PostgreSQL 沿用原資料庫，只有缺少版本時執行 `./bin/discord-bot db migrate`。切換 driver 會使用另一個資料庫，現有紀錄不會自動搬移。
+原有安裝若已填 `DATABASE_URL` 且未指定 driver，仍用 PostgreSQL。升級前先備份並停止 Bot。已套用 001–010 的 PostgreSQL 沿用原資料庫，備份後執行 `./bin/discord-bot db migrate` 補上第 011 號遷移（頻道摘要）；未到 011 時 Bot 不會啟動。DuckDB 在啟動時自行升級。切換 driver 會使用另一個資料庫，現有紀錄不會自動搬移。
 
 DuckDB 可保存對話、指令、稽核、用量及向量記憶，不需另裝資料庫或向量 extension。每個檔案只供一個 Bot 程序使用。多隻 Bot 要用不同的資料庫和佇列目錄；需讓多個程序存取同一資料庫時用 PostgreSQL。DuckDB 檔案應放在本機磁碟和只允許 Bot 帳號存取的目錄，停機後備份或使用 CLI 查閱。
 
@@ -64,11 +64,14 @@ DuckDB 可保存對話、指令、稽核、用量及向量記憶，不需另裝�
 | [`fireworks`](https://docs.fireworks.ai/tools-sdks/openai-compatibility) | `https://api.fireworks.ai/inference/v1` | `FIREWORKS_API_KEY` |
 | [`xai`](https://docs.x.ai/developers/rest-api-reference) | `https://api.x.ai/v1` | `XAI_API_KEY` |
 | [`wafer`](https://docs.wafer.ai/serverless/models) | `https://pass.wafer.ai/v1` | `WAFER_API_KEY` |
+| `anthropic` | `https://api.anthropic.com/v1` | `ANTHROPIC_API_KEY` |
 | [`ollama`](https://docs.ollama.com/api/openai-compatibility) | `http://127.0.0.1:11434/v1` | 無 |
 | [`lmstudio`](https://lmstudio.ai/docs/developer/openai-compat) | `http://127.0.0.1:1234/v1` | 無 |
 | [`vllm`](https://docs.vllm.ai/en/stable/serving/openai_compatible_server/) | `http://127.0.0.1:8000/v1` | 無 |
 
 本機模型須先下載並啟動 API。部分模型的 JSON 或參數支援不同；如端點不接受 `response_format`，在 JSON 對該路線設 `"jsonMode": false`，Bot 仍會要求並驗證 JSON。OpenAI 和 Groq 預設送 `max_completion_tokens`，其他送 `max_tokens`；可用 `tokenParameter` 覆寫。預設省略供應商的 `reasoning_effort`，可在模型設定指定。
+
+`anthropic` 不走 `/chat/completions`，而是使用原生 `/messages`：人設提示會獨立成一個 system 區塊並標記 prompt caching，同一人設的各階段和後續對話可重用快取。快取存活 5 分鐘，每次命中會續期；提示太短不會建立快取，例如 Haiku 5.5 最少要 512 tokens。原生路線每個階段都關閉 thinking 並固定送 effort `low`，`effort`、`controlEffort`、`reviewEffort`、`tokenParameter` 和 `jsonMode` 都不生效。Anthropic 沒有 embeddings 端點，`EMBEDDING_PROVIDER` 不能填 `anthropic`。
 
 向量記憶獨立設定：填 `EMBEDDING_PROVIDER` 或 `EMBEDDING_BASE_URL`，再填 `EMBEDDING_MODEL`。須確認端點支援相容的 `/embeddings`；可用 `EMBEDDING_API_KEY` 或上表的金鑰變數。聊天供應商切換不會更換 embedding，避免把不同模型的向量混在同一次檢索。
 
@@ -90,7 +93,30 @@ Bot 預設讀專案內的 `config.json`。可從 [config.example.json](../config
 
 這個例子要在 `.env` 設定 `DEEPSEEK_API_KEY`、`OPENAI_API_KEY`。每個 `id` 必須唯一，最多 5 條路線。用自架 API 可省略 `provider`，改填 `baseUrl`；如有金鑰，就填 `apiKeyEnv`。覆寫 preset 的 URL 時，預設金鑰不會送到其他地址。JSON 路線有值時取代單一 LLM 的環境設定；省略或留空時繼續用原設定。路線個別設定優先於 `modelDefaults`。兩者可調 `effort`、`controlEffort`、`reviewEffort`、`maxOutputTokens`、`controlMaxTokens`、`reviewMaxTokens`、`requestTimeoutMs`、`maxAttempts`、`tokenParameter` 和 `jsonMode`。
 
+路線可用 `api` 指定請求格式：`"anthropic"` 使用原生 `/messages`，`"openai"` 使用 `/chat/completions`。省略時，`provider` 為 `anthropic` 的路線用原生格式，其他一律用 OpenAI 相容格式。經自架閘道轉送 Anthropic API 時，填 `baseUrl` 並指定 `api`：
+
+```json
+{ "id": "claude", "baseUrl": "https://gateway.example/v1", "apiKeyEnv": "GATEWAY_API_KEY", "model": "claude-haiku-5-5", "api": "anthropic" }
+```
+
+原生路線的稽核會把 `usage.input_tokens` 改寫成輸入總量，包含快取讀取和快取寫入，並在 `usage.input_tokens_details.cached_tokens` 記下快取讀取量；`/usage` 因此把快取讀取算作已快取輸入，快取寫入算作未快取輸入。原本的 `cache_creation_input_tokens` 和 `cache_read_input_tokens` 會保留。
+
 餘額或配額用完時，Bot 直接依順序試下一個已設定的路線。限流、服務故障、逾時及無法使用的回應也可切換；安全攔截或有效的審查拒絕會照常處理。配額、認證或模型找不到時預設冷卻 300 秒，暫時故障預設 30 秒，供應商回傳較長的 `Retry-After` 時會延長冷卻，最多 24 小時。冷卻到期後，下次請求可再嘗試優先路線。每條路線每階段最多一至兩次嘗試，備援呼叫也會使用該路線的配額，並在稽核留下路線 ID。
+
+## 頻道摘要
+
+`config.json` 的 `conversation` 可調整自動摘要：
+
+| 設定 | 預設 | 說明 |
+| --- | ---: | --- |
+| `summary` | `true` | 設為 `false` 時不產生摘要，回覆也不帶入既有摘要 |
+| `summaryTriggerMessages` | 50 | 20–500，尚未摘要的較舊訊息累積到這個數量才更新 |
+
+每處理完一則訊息，Bot 會在背景檢查該頻道。最新的 `historyMessages` 則訊息屬於近期前文，不列入摘要；比它們更舊、尚未摘要的已記錄訊息達到門檻時，才連同既有摘要交給模型合併。因此首次摘要出現在已記錄訊息達到 `historyMessages` 加門檻之後，預設為 70 則。每次最多處理 150 則，其餘留待下次；同一頻道至少間隔一分鐘，模型失敗後等十分鐘再試。摘要只涵蓋資料庫已記錄的訊息，未執行 `/install` 的頻道累積較慢。
+
+摘要以 `summary` 欄位隨近期前文交給草稿與正式回答，優先度低於前文和目前訊息，不提供給是否插話的判斷。每個頻道每個年齡限制狀態各保存一份於 `channel_summaries`；切換年齡限制後重新累積。年齡限制頻道不產生也不使用摘要。
+
+摘要使用與聊天相同的模型路線，階段名稱為 `summary`，用量計入 `/usage`。模型的輸入、輸出與產生的摘要全文都保存在觸發該次更新的訊息的稽核紀錄（`summary` 與 `channel_summary` 階段），不像 `/catchup` 只留中繼資料。
 
 ## 懶人包 `/catchup`
 
@@ -117,4 +143,4 @@ Bot 預設讀專案內的 `config.json`。可從 [config.example.json](../config
 
 摘要採用目前載入的人設作輕微語氣參考。懶人包及成人審查的模型稽核不保存逐字稿、摘要或供應商錯誤正文；只保存模型、用量及數量等中繼資料，費用仍計入 `/usage`。指令結果不保存摘要。`persistFetched` 回填的是原始頻道訊息，與摘要稽核分開；設為 `false` 可關閉這項回填。
 
-`conversation` 可調近期前文數（1–50）、一次向量檢索的結果上限（1–15）及每則訊息最多讀取的圖片數（1–5）。`rememberAllowedUserIds` 可開放指定 Discord 使用者匯入參考資料。SearXNG、OCR、手動資料匯入及其他 Bot 互聊皆可按需啟用。
+`conversation` 可調近期前文數（1–100）、一次向量檢索的結果上限（1–15）及每則訊息最多讀取的圖片數（1–5）。`rememberAllowedUserIds` 可開放指定 Discord 使用者匯入參考資料。SearXNG、OCR、手動資料匯入及其他 Bot 互聊皆可按需啟用。

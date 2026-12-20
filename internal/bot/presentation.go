@@ -24,6 +24,7 @@ var (
 	citation         = regexp.MustCompile(`\[\^?\d+(?:\s*[,–-]\s*\d+)*\]|【\d+】`)
 	sourceMarker     = regexp.MustCompile(`(?i)\[\[?source[_ -]?\d+\]?\]`)
 	leakedTag        = regexp.MustCompile(`(?i)(?:<|\[)/?(?:think|thinking|reasoning|analysis)\b`)
+	fillerOpener     = regexp.MustCompile(`^(?:[欸誒诶哈嗯喔噢啊哇呃哎唉嘿]{1,2}[\s，,、！!？?~～…]+)+`)
 	reasoningHeading = regexp.MustCompile(`(?im)^\s*(?:#{1,6}\s+)?(?:\*\*)?(?:思考(?:過程)?|推理(?:過程)?|思路|reasoning|analysis|chain of thought)(?:\*\*)?\s*[:：]`)
 )
 
@@ -64,6 +65,15 @@ func stripCitations(text string) string {
 	}
 	b.WriteString(text[last:])
 	return b.String()
+}
+
+// trimOpener drops a leading interjection ("欸 ", "哈哈 ", "嗯…") that the model
+// adds out of habit. A reply that is nothing but the interjection is kept.
+func trimOpener(text string) string {
+	if rest := fillerOpener.ReplaceAllString(text, ""); strings.TrimSpace(rest) != "" {
+		return rest
+	}
+	return text
 }
 func publicReply(text string) string {
 	if repeatedClosing.MatchString(text) {

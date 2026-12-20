@@ -88,7 +88,7 @@ ON CONFLICT (id) DO NOTHING RETURNING id`
   WHERE e.outcome = 'received'
     AND ($2::text IS NULL OR e.route_id = $3
       OR ($4 AND e.route_id IS NULL))
-    AND e.stage IN ('decide', 'filter_input', 'filter_output', 'draft', 'search_gate', 'answer', 'catchup', 'catchup_map', 'catchup_reduce')
+    AND e.stage IN ('decide', 'filter_input', 'filter_output', 'draft', 'search_gate', 'answer', 'catchup', 'catchup_map', 'catchup_reduce', 'summary')
 ), tokens AS (
   SELECT same_model,
     CASE WHEN input ~ '^[0-9]{1,18}$' THEN input::bigint END AS input,
@@ -223,4 +223,18 @@ SELECT id, author_id, author_name, role, content, created_at, reference_id, ocr,
 FROM candidates WHERE 1 - (__DISTANCE__) >= $11
 ORDER BY __DISTANCE__,
   knowledge DESC, CASE WHEN NOT knowledge THEN id::__ID_TYPE__ END DESC, created_at DESC, id DESC LIMIT $12`
+	qSummary        = `SELECT summary, through_id, message_count FROM channel_summaries WHERE channel_id = $1 AND epoch = $2`
+	qSummaryThrough = `SELECT through_id FROM channel_summaries WHERE channel_id = $1 AND epoch = $2`
+	qSummaryCutoff  = `SELECT id FROM messages WHERE channel_id = $1 AND epoch = $2
+        ORDER BY id::__ID_TYPE__ DESC LIMIT 1 OFFSET $3`
+	qSummaryPending = `SELECT ` + messageColumns + ` FROM messages
+        WHERE channel_id = $1 AND epoch = $2
+          AND id::__ID_TYPE__ > $3::__ID_TYPE__ AND id::__ID_TYPE__ < $4::__ID_TYPE__
+        ORDER BY id::__ID_TYPE__ LIMIT $5`
+	qSaveSummary = `INSERT INTO channel_summaries (channel_id, epoch, summary, through_id, message_count, updated_at)
+VALUES ($1, $2, $3, $4, $5, now())
+ON CONFLICT (channel_id, epoch) DO UPDATE SET
+  summary = excluded.summary, through_id = excluded.through_id,
+  message_count = channel_summaries.message_count + excluded.message_count,
+  updated_at = excluded.updated_at`
 )

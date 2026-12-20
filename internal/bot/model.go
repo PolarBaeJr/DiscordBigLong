@@ -41,6 +41,7 @@ type languageModel struct {
 	routes         []modelRoute
 	mu             sync.Mutex
 	quota, failure time.Duration
+	cachePrefixes  []string
 }
 
 func serviceHTTP() *http.Client {
@@ -111,6 +112,10 @@ func (m *languageModel) askRoute(ctx context.Context, c modelConfig, stage strin
 	case "decide", "search_gate":
 		timeout, effort, tokens = min(timeout, 30*time.Second), c.ControlEffort, c.ControlTokens
 	}
+	native := c.API == "anthropic"
+	if native {
+		effort = "low"
+	}
 	retryFormat := false
 	for a := 1; a <= c.Attempts; a++ {
 		if guard != nil {
@@ -127,14 +132,20 @@ func (m *languageModel) askRoute(ctx context.Context, c modelConfig, stage strin
 				input = append(Prompt{{"system", retryHint}}, input...)
 			}
 		}
-		payload := Fields{"model": c.Model, "messages": input, "stream": false, c.TokenParameter: tokens}
+		endpoint, payload := "chat/completions", Fields{"model": c.Model, "messages": input, "stream": false, c.TokenParameter: tokens}
 		if c.JSONMode {
 			payload["response_format"] = Fields{"type": "json_object"}
 		}
 		if effort != "provider" {
 			payload["reasoning_effort"] = effort
 		}
-		raw, err := loggedRequest(ctx, m.client, c, "chat/completions", payload, timeout, stage, audit)
+		if native {
+			endpoint, payload = "messages", anthropicPayload(c.Model, input, tokens, m.cachePrefixes)
+			if schema := anthropicSchema(stage); schema != nil {
+				payload["output_config"].(Fields)["format"] = Fields{"type": "json_schema", "schema": schema}
+			}
+		}
+		raw, err := loggedRequest(ctx, m.client, c, endpoint, payload, timeout, stage, audit)
 		if err != nil {
 			var me *modelError
 			if !errors.As(err, &me) || !me.retry || a == c.Attempts || me.wait > 5*time.Second {
@@ -160,9 +171,17 @@ func (m *languageModel) askRoute(ctx context.Context, c modelConfig, stage strin
 		}
 		finish, content := "", (*string)(nil)
 		var finishField *string
-		if decode(raw, &envelope, false) == nil && len(envelope.Choices) > 0 && envelope.Choices[0].Message != nil {
+		if native {
+			finish, finishField, content = anthropicResult(raw)
+		} else if decode(raw, &envelope, false) == nil && len(envelope.Choices) > 0 && envelope.Choices[0].Message != nil {
 			choice := envelope.Choices[0]
 			finish, finishField, content = val(choice.Finish), choice.Finish, choice.Message.Content
+		}
+		if content != nil {
+			// Some models (Claude through the OpenAI-compatible endpoint, which has no
+			// json_object mode) wrap the JSON in a Markdown code fence.
+			unfenced := unfence(*content)
+			content = &unfenced
 		}
 		normal := finish == "" || finish == "stop"
 		var obj Fields
@@ -206,7 +225,7 @@ func (m *languageModel) askRoute(ctx context.Context, c modelConfig, stage strin
 		if a == c.Attempts {
 			return nil, &modelError{stage: stage, failover: "format"}
 		}
-		if effort != "provider" {
+		if !native && effort != "provider" {
 			if stage == "decide" || stage == "search_gate" {
 				effort = "none"
 			} else if effort != "none" {
@@ -219,6 +238,132 @@ func (m *languageModel) askRoute(ctx context.Context, c modelConfig, stage strin
 		}
 	}
 	return nil, modelFailure(stage)
+}
+
+// anthropicSchema returns the JSON schema the API should enforce for a stage,
+// or nil for stages whose shape is only checked by their validator. The
+// Messages API has no json_object mode; without a schema the model sometimes
+// answers in character with no JSON wrapper. Each
+// distinct schema keeps its own prompt-cache entry. The reply stages (draft,
+// answer) are left out on purpose: under a schema the model wrote much
+// shorter explanations, so they keep the prompt hint and the format retry.
+func anthropicSchema(stage string) Fields {
+	text := Fields{"type": "string"}
+	object := func(required []string, props Fields) Fields {
+		return Fields{"type": "object", "properties": props, "required": required, "additionalProperties": false}
+	}
+	switch stage {
+	case "decide":
+		// reason comes first so the choice follows the reasoning; action-first
+		// made the model reply noticeably more often.
+		// Raw JSON, because a Go map would marshal "action" before "reason".
+		return Fields{"type": "object", "required": []string{"reason", "action"}, "additionalProperties": false,
+			"properties": json.RawMessage(`{"reason":{"type":"string"},"action":{"type":"string","enum":["reply","skip"]}}`)}
+	case "filter_input", "filter_output":
+		return object([]string{"verdict"}, Fields{"verdict": Fields{"type": "string", "enum": []string{"allow", "reject"}}, "reason": text})
+	case "search_gate":
+		return object([]string{"public"}, Fields{"public": Fields{"type": "boolean"}})
+	case "summary":
+		return object([]string{"summary"}, Fields{"summary": text})
+	}
+	return nil
+}
+
+// anthropicPayload builds a native Messages request. The persona is sent as its
+// own system block so the provider can cache it across stages and turns.
+const anthropicJSONHint = "輸出格式：整則回覆只能是一個符合上述欄位的 JSON 物件，第一個字元是 {，最後一個字元是 }。不要先用角色語氣回話，不要加 Markdown、程式碼區塊或任何說明文字；角色語氣只寫在 JSON 的文字欄位裡。"
+
+func anthropicPayload(model string, input Prompt, tokens int, prefixes []string) Fields {
+	system, messages := []string{}, []Fields{}
+	for _, m := range input {
+		if m.Role == "system" {
+			system = append(system, m.Content)
+		} else {
+			messages = append(messages, Fields{"role": m.Role, "content": m.Content})
+		}
+	}
+	payload := Fields{"model": model, "max_tokens": tokens, "messages": messages,
+		"thinking": Fields{"type": "disabled"}, "output_config": Fields{"effort": "low"}}
+	text, prefix := strings.Join(system, "\n"), ""
+	for _, p := range prefixes {
+		if len(p) > len(prefix) && strings.HasPrefix(text, p) {
+			prefix = p
+		}
+	}
+	cache := Fields{"type": "ephemeral"}
+	switch rest := text[len(prefix):]; {
+	case text == "":
+	case prefix == "":
+		payload["system"] = []Fields{{"type": "text", "text": text}}
+	case strings.TrimSpace(rest) == "":
+		payload["system"] = []Fields{{"type": "text", "text": text, "cache_control": cache}}
+	default:
+		payload["system"] = []Fields{{"type": "text", "text": prefix, "cache_control": cache}, {"type": "text", "text": rest}}
+	}
+	if blocks, ok := payload["system"].([]Fields); ok {
+		// The Messages API has no json_object mode, so the format rule goes last,
+		// after the persona, where it is not part of the cached prefix.
+		payload["system"] = append(blocks, Fields{"type": "text", "text": anthropicJSONHint})
+	}
+	return payload
+}
+
+// anthropicResult maps a Messages response onto the chat/completions envelope fields.
+func anthropicResult(raw []byte) (finish string, finishField, content *string) {
+	var envelope struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		Stop *string `json:"stop_reason"`
+	}
+	if decode(raw, &envelope, false) != nil || envelope.Content == nil {
+		return "", nil, nil
+	}
+	text := ""
+	for _, block := range envelope.Content {
+		if block.Type == "text" {
+			text += block.Text
+		}
+	}
+	finish = val(envelope.Stop)
+	switch finish {
+	case "end_turn":
+		finish = "stop"
+	case "max_tokens":
+		finish = "length"
+	}
+	return finish, envelope.Stop, &text
+}
+
+// anthropicUsage rewrites usage so input_tokens is the total input, including
+// cache writes and reads, which is what the usage queries expect.
+func anthropicUsage(fields map[string]any) bool {
+	usage, ok := fields["usage"].(map[string]any)
+	if !ok {
+		return false
+	}
+	var n [3]int64
+	for i, key := range []string{"input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"} {
+		v, ok := usage[key].(json.Number)
+		if !ok {
+			if i == 0 {
+				return false
+			}
+			continue
+		}
+		parsed, err := v.Int64()
+		if err != nil || parsed < 0 {
+			if i == 0 {
+				return false
+			}
+			continue
+		}
+		n[i] = parsed
+	}
+	usage["input_tokens"] = n[0] + n[1] + n[2]
+	usage["input_tokens_details"] = Fields{"cached_tokens": n[2]}
+	return true
 }
 
 var quotaCodes = []string{"insufficient_quota", "insufficient_balance", "insufficient_credits", "credit_balance_too_low", "quota_exceeded", "billing_hard_limit_reached", "billing_not_active"}
@@ -271,7 +416,12 @@ func loggedRequest(ctx context.Context, client *http.Client, c modelConfig, endp
 		return nil, modelFailure(stage)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if c.Key != "" {
+	if c.API == "anthropic" {
+		req.Header.Set("anthropic-version", "2023-06-01")
+		if c.Key != "" {
+			req.Header.Set("x-api-key", c.Key)
+		}
+	} else if c.Key != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Key)
 	}
 	resp, err := client.Do(req)
@@ -301,6 +451,11 @@ func loggedRequest(ctx context.Context, client *http.Client, c modelConfig, endp
 	embedded := fields["error"] != nil && fields["error"] != false && !choices && !embeddings
 	status := resp.StatusCode
 	if status >= 200 && status < 300 && valid && !embedded {
+		if c.API == "anthropic" && anthropicUsage(fields) {
+			if normalised, err := jsonBytes(fields); err == nil {
+				raw = normalised
+			}
+		}
 		if err := audit(Audit{Stage: stage, Outcome: "received", Data: json.RawMessage(raw)}); err != nil {
 			return nil, err
 		}
@@ -325,7 +480,7 @@ func loggedRequest(ctx context.Context, client *http.Client, c modelConfig, endp
 		code = "provider_invalid_json"
 	}
 	if err := audit(Audit{Stage: stage, Outcome: "failed", Data: Fields{"code": code, "errorName": "ProviderError", "body": decoded,
-		"requestId": optional(resp.Header.Get("X-Request-Id")), "retryAfterMs": wait.Milliseconds()}}); err != nil {
+		"requestId": optional(first(resp.Header.Get("X-Request-Id"), resp.Header.Get("Request-Id"))), "retryAfterMs": wait.Milliseconds()}}); err != nil {
 		return nil, err
 	}
 	me := &modelError{stage: stage, wait: wait}
@@ -403,4 +558,17 @@ func report(kind string, err error) {
 	default:
 		slog.Error(kind, "class", fmt.Sprintf("%T", err))
 	}
+}
+
+// unfence strips a single Markdown code fence wrapped around a whole reply.
+func unfence(s string) string {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "```") || !strings.HasSuffix(t, "```") || len(t) < 6 {
+		return s
+	}
+	nl := strings.IndexByte(t, '\n')
+	if nl < 0 || nl > len(t)-3 {
+		return s
+	}
+	return strings.TrimSpace(t[nl+1 : len(t)-3])
 }

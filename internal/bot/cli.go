@@ -63,14 +63,14 @@ func Run(ctx context.Context, args []string, out io.Writer, version string) erro
 		}
 		models := []Fields{}
 		for _, r := range c.Routes {
-			models = append(models, Fields{"id": r.RouteID, "model": r.Model})
+			models = append(models, Fields{"id": r.RouteID, "model": r.Model, "api": first(r.API, "openai")})
 		}
 		var embed *string
 		if c.Embed != nil {
 			embed = &c.Embed.Model
 		}
 		_, err = fmt.Fprintln(out, compactJSON(Fields{"profile": c.Profile, "database": c.DB.Driver, "concurrency": c.Concurrency,
-			"chatRoutes": models, "embedding": embed, "search": c.SearchURL != "", "ocr": c.OCR}))
+			"chatRoutes": models, "embedding": embed, "search": c.SearchURL != "", "ocr": c.OCR, "summary": c.Summary}))
 		return err
 	case "db":
 		if len(args) != 2 || (args[1] != "migrate" && args[1] != "replay-journal") {

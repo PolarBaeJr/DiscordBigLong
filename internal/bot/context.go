@@ -24,6 +24,7 @@ type conversationInput struct {
 	} `json:"self"`
 	Current   contextMessage   `json:"current"`
 	History   []contextMessage `json:"history"`
+	Summary   string           `json:"summary,omitempty"`
 	Knowledge []struct {
 		ID   string `json:"id"`
 		Text string `json:"text"`
@@ -37,6 +38,7 @@ type contextBuilder struct {
 	ocr                                   *imageReader
 	historyLimit, memoryLimit, imageLimit int
 	similarity                            float64
+	summaries                             bool
 }
 
 func usableHistory(m Message) bool {
@@ -196,7 +198,23 @@ func (b *contextBuilder) build(ctx context.Context, t Turn, audit Record) (conve
 		out.History[len(recent)-1-i] = contextSnapshot(m, b.botID, false)
 		ids[i] = m.ID
 	}
-	err = audit(Audit{Stage: "context", Outcome: "assembled", Data: Fields{"recentIds": ids, "memoryIds": []string{}, "history": out.History}})
+	data := Fields{"recentIds": ids, "memoryIds": []string{}, "history": out.History}
+	if b.summaries && !t.Scope.Adult {
+		// The summary is optional background; a failed read never fails the turn.
+		v, err := b.store.summary(ctx, t.Scope)
+		if err != nil {
+			if ctx.Err() != nil {
+				return out, err
+			}
+			if err := audit(Audit{Stage: "channel_summary", Outcome: "read_failed"}); err != nil {
+				return out, err
+			}
+		} else if v.Text != "" && beforeID(v.ThroughID, t.ID) {
+			out.Summary = v.Text
+			data["summary"], data["summaryThroughId"] = v.Text, v.ThroughID
+		}
+	}
+	err = audit(Audit{Stage: "context", Outcome: "assembled", Data: data})
 	return out, err
 }
 func newer(a, b Message) int {

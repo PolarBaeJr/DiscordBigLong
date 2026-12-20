@@ -33,6 +33,7 @@ type routeConfig struct {
 	BaseURL  string `json:"baseUrl"`
 	KeyEnv   string `json:"apiKeyEnv"`
 	Model    string `json:"model"`
+	API      string `json:"api"`
 }
 type catchupConfig struct {
 	Enabled                  bool   `json:"enabled"`
@@ -84,9 +85,11 @@ type fileConfig struct {
 		Failure *int `json:"failureCooldownSeconds"`
 	} `json:"failover"`
 	Conversation struct {
-		History *int `json:"historyMessages"`
-		Memory  *int `json:"memoryResults"`
-		OCR     *int `json:"ocrAttachments"`
+		History        *int  `json:"historyMessages"`
+		Memory         *int  `json:"memoryResults"`
+		OCR            *int  `json:"ocrAttachments"`
+		Summary        *bool `json:"summary"`
+		SummaryTrigger *int  `json:"summaryTriggerMessages"`
 	} `json:"conversation"`
 }
 type modelConfig struct {
@@ -95,6 +98,7 @@ type modelConfig struct {
 	Tokens, ControlTokens, ReviewTokens, Attempts int
 	Timeout                                       time.Duration
 	JSONMode                                      bool
+	API                                           string
 }
 type preset struct{ URL, Key, Token string }
 
@@ -109,6 +113,7 @@ var presets = map[string]preset{
 	"fireworks":  {"https://api.fireworks.ai/inference/v1", "FIREWORKS_API_KEY", ""},
 	"xai":        {"https://api.x.ai/v1", "XAI_API_KEY", ""},
 	"wafer":      {"https://pass.wafer.ai/v1", "WAFER_API_KEY", ""},
+	"anthropic":  {"https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", ""},
 	"ollama":     {"http://127.0.0.1:11434/v1", "", ""},
 	"lmstudio":   {"http://127.0.0.1:1234/v1", "", ""},
 	"vllm":       {"http://127.0.0.1:8000/v1", "", ""},
@@ -131,9 +136,10 @@ type config struct {
 	Peers                                    peerPolicy
 	SearchURL, PrivacyURL, SpoolDir, Profile string
 	Concurrency, History, Memory, Images     int
+	SummaryTrigger                           int
 	QuotaCooldown, FailureCooldown           time.Duration
 	Similarity                               float64
-	OCR                                      bool
+	OCR, Summary                             bool
 }
 
 var snowflakePattern = regexp.MustCompile(`^[0-9]{17,20}$`)
@@ -292,7 +298,7 @@ func knownPreset(name string) (preset, error) {
 func forEnvironment(env Environment, prefix string) (*modelConfig, error) {
 	provider := env(prefix + "_PROVIDER")
 	p, err := knownPreset(provider)
-	if err != nil {
+	if err != nil || (provider == "anthropic" && prefix != "LLM") {
 		return nil, fmt.Errorf("Set a valid %s_PROVIDER", prefix)
 	}
 	base := first(env(prefix+"_BASE_URL"), p.URL)
@@ -315,6 +321,9 @@ func forEnvironment(env Environment, prefix string) (*modelConfig, error) {
 		return &c, nil
 	}
 	c.RouteID = first(provider, "legacy")
+	if provider == "anthropic" {
+		c.API = "anthropic"
+	}
 	c.ControlEffort = first(env("LLM_CONTROL_EFFORT"), c.ControlEffort)
 	c.ReviewEffort = first(env("LLM_REVIEW_EFFORT"), c.ReviewEffort)
 	timeout := int(c.Timeout / time.Millisecond)
@@ -389,7 +398,8 @@ func loadConfig(env Environment) (config, error) {
 		p, err := knownPreset(spec.Provider)
 		base, model := first(spec.BaseURL, p.URL), strings.TrimSpace(spec.Model)
 		if err != nil || !HTTPRoot(base) || model == "" || seen[spec.ID] || !routePattern.MatchString(spec.ID) ||
-			(spec.KeyEnv != "" && !envPattern.MatchString(spec.KeyEnv)) {
+			(spec.KeyEnv != "" && !envPattern.MatchString(spec.KeyEnv)) ||
+			(spec.API != "" && spec.API != "openai" && spec.API != "anthropic") {
 			return c, errors.New("invalid llmProviders route")
 		}
 		seen[spec.ID] = true
@@ -403,6 +413,9 @@ func loadConfig(env Environment) (config, error) {
 		}
 		m := modelFor(base, key, model, "explicit", p.Token)
 		m.RouteID = spec.ID
+		if spec.API == "anthropic" || (spec.API == "" && spec.Provider == "anthropic") {
+			m.API = "anthropic"
+		}
 		if err := f.Defaults.apply(&m); err != nil {
 			return c, err
 		}
@@ -456,7 +469,7 @@ func loadConfig(env Environment) (config, error) {
 		dest *int
 		max  int
 	}{
-		{f.Conversation.History, &c.History, 50}, {f.Conversation.Memory, &c.Memory, 15}, {f.Conversation.OCR, &c.Images, 5},
+		{f.Conversation.History, &c.History, 100}, {f.Conversation.Memory, &c.Memory, 15}, {f.Conversation.OCR, &c.Images, 5},
 		{f.Failover.Quota, &quota, 86400}, {f.Failover.Failure, &failure, 3600},
 	} {
 		if v.src != nil {
@@ -465,6 +478,16 @@ func loadConfig(env Environment) (config, error) {
 			}
 			*v.dest = *v.src
 		}
+	}
+	c.Summary, c.SummaryTrigger = true, 50
+	if f.Conversation.Summary != nil {
+		c.Summary = *f.Conversation.Summary
+	}
+	if v := f.Conversation.SummaryTrigger; v != nil {
+		if *v < 20 || *v > 500 {
+			return c, errors.New("configuration value out of range")
+		}
+		c.SummaryTrigger = *v
 	}
 	c.QuotaCooldown, c.FailureCooldown = time.Duration(quota)*time.Second, time.Duration(failure)*time.Second
 	c.Similarity, err = strconv.ParseFloat(first(env("MEMORY_MIN_SIMILARITY"), "0.7"), 64)

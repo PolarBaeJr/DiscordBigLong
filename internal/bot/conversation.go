@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-type prompts struct{ General, Adult, Filter, Refusal string }
+type prompts struct{ General, Adult, Filter, Refusal, Style string }
 
 var refusalText = regexp.MustCompile(`回覆固定為：「([^」]+)」`)
 
@@ -34,6 +34,11 @@ func loadPrompts() (p prompts, err error) {
 		return p, errors.New("invalid system prompt files")
 	}
 	p.Refusal = r[1]
+	// Optional: a short style reminder placed after every other reply
+	// instruction, where it outweighs the much longer persona text.
+	if data, err := os.ReadFile("replyStylePrompt.md"); err == nil {
+		p.Style = strings.TrimSpace(string(data))
+	}
 	return p, nil
 }
 func prompt(system string, input any) Prompt {
@@ -177,7 +182,9 @@ func (c *conversation) lookup(ctx context.Context, raw string, audit Record, gua
 func (c *conversation) run(ctx context.Context, t Turn, input conversationInput, audit Record, guard, onReply func() error) (outcome, error) {
 	refuse := outcome{"refused", &c.p.Refusal}
 	if !t.direct() {
-		choice, err := c.model.ask(ctx, "decide", prompt(c.p.General+"\n"+decisionPrompt, input), validateDecision, audit, guard)
+		decision := input
+		decision.Summary = ""
+		choice, err := c.model.ask(ctx, "decide", prompt(c.p.General+"\n"+decisionPrompt, decision), validateDecision, audit, guard)
 		if err != nil {
 			return outcome{}, err
 		}
@@ -212,7 +219,7 @@ func (c *conversation) run(ctx context.Context, t Turn, input conversationInput,
 	}
 	parts := []string{tone, languagePrompt(first(input.Current.Text, input.Current.ImageText))}
 	if !t.Scope.Adult {
-		parts = append(parts, "這是一般頻道。回覆必須適合未成年讀者，避免露骨色情或性角色扮演。")
+		parts = append(parts, "這是一般頻道，不是成人頻道。黃腔、曖昧玩笑和成人話題可以接，但點到為止：用暗示和玩笑帶過，不寫露骨的性描寫，不玩性角色扮演；對方想要更露骨的內容時，說這個去成人頻道再聊。不得把未滿 18 歲的人或被描寫為兒少的角色帶入任何性化內容。")
 	}
 	parts = append(parts,
 		`以 JSON 欄位 "final_text" 提供單則回覆正文，請勿輸出思考、來源、引用、網址或調試資訊。`,
@@ -220,8 +227,14 @@ func (c *conversation) run(ctx context.Context, t Turn, input conversationInput,
 		"依 authorId、isBot 和 self.id 分辨發話者，只扮演自己，不代替其他角色說話。多位 bot 可回應同一位使用者；對其他 bot 只作必要補充，不主動點名、反問或邀請它繼續，以免循環對話。",
 		"如果無法查證最新資訊，請直接說明不確定。只能根據實際取得的搜尋結果聲稱有搜尋。",
 		"回覆正文不提及本輪內部記憶查詢、向量資料庫查詢或其成敗；直接正常回答。資訊仍不足時如實說明不確定，不編造事實。")
+	if input.Summary != "" {
+		parts = append(parts, summaryHint)
+	}
 	if input.Current.AttachmentCount > 0 && input.Current.ImageText == "" {
 		parts = append(parts, "這輪沒有可用的圖片辨識文字。若使用者詢問圖片，只能請他描述畫面或貼上文字。")
+	}
+	if c.p.Style != "" {
+		parts = append(parts, c.p.Style)
 	}
 	system := strings.Join(parts, "\n")
 	if t.Scope.Adult {
@@ -306,7 +319,7 @@ func (c *conversation) run(ctx context.Context, t Turn, input conversationInput,
 			return outcome{}, err
 		}
 	}
-	text := publicReply(field(answer, "final_text"))
+	text := trimOpener(publicReply(field(answer, "final_text")))
 	if text == "" {
 		return outcome{}, modelFailure("invalid_public_reply")
 	}

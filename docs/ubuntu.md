@@ -45,7 +45,7 @@ psql -X -h 127.0.0.1 -U fatfish -d discordbigfatfish -W -c "SELECT '[1,0]'::vect
 
 `config.json` 的 `rememberAllowedUserIds` 是可寫入參考資料的 Discord user ID 字串清單，預設空清單，不依賴 Discord 管理權限。修改後重啟服務。白名單使用者可直接把文字 DM 給 Bot，或在 Bot DM 使用 `/remember content:參考資料`。DM 匯入是這隻 Bot 在各伺服器、頻道回答時可檢索的共用知識；頻道內 `/remember` 匯入的資料仍維持原有的頻道與年齡限制範圍。每次最多 6000 字元，自動分段後寫入。
 
-既有 PostgreSQL 安裝先用發行包的 `sql/postgres-preflight.sql` 檢查版本，缺少遷移時才執行 `discord-bot db migrate`。DM 的 `/remember` 須註冊 global 指令；原本有 guild 註冊時也要在原範圍重跑，以清除舊的 Manage Channels 限制。直接貼文字的 DM 匯入不依賴指令註冊。
+既有 PostgreSQL 安裝先用發行包的 `sql/postgres-preflight.sql` 檢查版本，未到 011 時備份後執行 `discord-bot db migrate`。DM 的 `/remember` 須註冊 global 指令；原本有 guild 註冊時也要在原範圍重跑，以清除舊的 Manage Channels 限制。直接貼文字的 DM 匯入不依賴指令註冊。
 
 ## 3. 自架 SearXNG（選用）
 
@@ -113,7 +113,7 @@ run_release() {
     -- "$release/bin/discord-bot" "$@"
 }
 run_release config check
-# 新 PostgreSQL 或確認缺少 schema 版本時才執行：
+# 新 PostgreSQL 或 schema 版本未到 011 時，備份後執行：
 # run_release db migrate
 run_release commands deploy --scope guild --dry-run
 run_release commands deploy --scope guild
@@ -133,13 +133,13 @@ sudo journalctl -u discordbigfatfish -n 50 --no-pager
 
 1. 核對執行檔版本、`bot-profile`、設定與校驗碼。保存現有 `current` 指向、systemd unit 和兩個註冊範圍的 `commands list`。同一 token 只啟動一個版本。
 2. 停止舊版。備份 PostgreSQL 或 DuckDB、inbox、環境檔、`config.json` 與人設。先在備份副本驗證新版能讀取資料並重播 spool。
-3. PostgreSQL 可用 `psql -X -v ON_ERROR_STOP=1 -f sql/postgres-preflight.sql`，在連線參數內選定目標 DB。版本為 001–010 時直接沿用資料庫。若缺版本，先在副本驗證，再用 `run_release db migrate` 套用已附的 SQL。切換前執行 `run_release db replay-journal`。已入庫未完成的工作會由 Go 恢復。
+3. PostgreSQL 可用 `psql -X -v ON_ERROR_STOP=1 -f sql/postgres-preflight.sql`，在連線參數內選定目標 DB。版本為 001–011 時直接沿用資料庫。若缺版本（包括只到 010），先在副本驗證，再用 `run_release db migrate` 套用已附的 SQL。DuckDB 於啟動時自行升到版本 2。切換前執行 `run_release db replay-journal`。已入庫未完成的工作會由 Go 恢復。
 4. 設 `BOT_MAX_CONCURRENT_TURNS=2`，切換 `current` 和 Go unit，執行 `systemctl daemon-reload` 並啟動。觀察 RAM、CPU、排隊、送達、逾時和 HTTP 429，確認有資源餘量後才試 4 和 8。核對既有指令及其權限，需要時在原範圍執行 `run_release commands deploy`。移除測試指令請依[設定手冊](configuration.md#註冊列出和移除-discord-指令)預覽後按 ID 執行。
 5. 回滾時先停 Go。以 Go CLI 重播 inbox，保留切換後的新資料。將 `current` 指回先前驗證過的 Git 版本，安裝該版本的 `deploy/systemd.service`。若要回到 Bun 版，可從 Git 取出 `8f9ca0e`，依該 commit 的 README 準備依賴並驗證 schema。再執行 `systemctl daemon-reload` 並啟動。若註冊曾更動，依保存的各範圍清單恢復所需指令。資料本身受損才用備份還原，並先保存現場副本。
 
 ## 5. 稽核與資料維護
 
-多 Bot 的設定與額度請見 [README](../README.md#多隻-bot-共用頻道)。第 007 號遷移新增發話者 bot 標記、佔位完成狀態和持久額度。若資料庫缺少此版本，依上面的升級步驟補齊；版本已到 010 可直接沿用。既有 `.env` 可設定 `PEER_BOT_IDS` 和各項額度，白名單留空時不啟用互聊。
+多 Bot 的設定與額度請見 [README](../README.md#多隻-bot-共用頻道)。第 007 號遷移新增發話者 bot 標記、佔位完成狀態和持久額度。若資料庫缺少此版本，依上面的升級步驟補齊；版本已到 007 以上時不必為此另行處理。既有 `.env` 可設定 `PEER_BOT_IDS` 和各項額度，白名單留空時不啟用互聊。
 
 `messages.author_is_bot` 區分真人與 bot。`peer_turn_claims` 保存每次獲准評估的真人訊息 ID 與時間；`audit_events` 的 `peer_gate` 會記錄放行或略過原因，例如 `peer_turn_limit`、`peer_cooldown`、`peer_no_recent_human`。限制會先於任何付費模型呼叫，略過結果也會保存至 `turn_log`。清理資料時亦要移除對應的額度紀錄。
 
@@ -231,6 +231,7 @@ CREATE TEMP TABLE purge_events AS
 DELETE FROM audit_event_fields WHERE event_id IN (SELECT id FROM purge_events);
 DELETE FROM audit_events WHERE id IN (SELECT id FROM purge_events);
 DELETE FROM peer_turn_claims WHERE channel_id = '<CHANNEL_ID>';
+DELETE FROM channel_summaries WHERE channel_id = '<CHANNEL_ID>';
 DELETE FROM message_embeddings WHERE message_id IN (SELECT id FROM purge_messages);
 DELETE FROM message_attachments WHERE message_id IN (SELECT id FROM purge_messages);
 DELETE FROM manual_memories WHERE interaction_id IN (SELECT interaction_id FROM purge_commands);
